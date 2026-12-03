@@ -92,6 +92,12 @@ public class FinanceController {
     @PreAuthorize("hasRole('SUPERADMIN')")
     public java.util.Collection<Map<String, Object>> overview() { return summaryService.overview(); }
 
+    /** Deuda vigente de la unidad (misma regla que bloquea reservas). Residente de la unidad o ADMIN del edificio. */
+    @GetMapping("/debt-status/units/{unitId:[0-9]+}")
+    public FeeService.DebtStatus debtStatus(@PathVariable Long unitId) {
+        return feeService.debtStatusFor(unitId);
+    }
+
     @GetMapping("/summary/me")
     public Map<String, Object> mySummary() { return summaryService.mine(); }
 }

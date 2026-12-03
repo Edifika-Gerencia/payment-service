@@ -5,6 +5,9 @@ import com.edifika.payment.infrastructure.FeeRepository;
 import com.edifika.payment.interfaces.Dtos.*;
 import com.edifika.payment.shared.client.NotificationClient;
 import com.edifika.payment.shared.client.ResidentialClient;
+import com.edifika.payment.online.domain.exceptions.PaymentAlreadyInProgressException;
+import com.edifika.payment.online.domain.model.valueobjects.OnlinePaymentStatus;
+import com.edifika.payment.online.infrastructure.persistence.jpa.repositories.OnlinePaymentAttemptRepository;
 import com.edifika.payment.shared.exception.BusinessException;
 import com.edifika.payment.shared.security.Access;
 import com.edifika.payment.shared.security.CurrentUser;
@@ -25,8 +28,11 @@ public class FeeService {
     private final ResidentialClient residential;
     private final Access access;
     private final NotificationClient notifier;
+    private final OnlinePaymentAttemptRepository onlineAttempts;
 
-    public FeeService(FeeRepository fees, ResidentialClient residential, Access access, NotificationClient notifier) {
+    public FeeService(FeeRepository fees, ResidentialClient residential, Access access, NotificationClient notifier,
+                      OnlinePaymentAttemptRepository onlineAttempts) {
+        this.onlineAttempts = onlineAttempts;
         this.fees = fees;
         this.residential = residential;
         this.access = access;
@@ -112,11 +118,28 @@ public class FeeService {
         var f = fees.findForUpdateByTypeAndReference("RESERVATION", reservationId).orElse(null);
         if (f == null) return true;
         if (f.getPaidAmount().signum() > 0) return false;
+        if (hasOnlinePaymentInProgress(f)) return false;   // un cobro con tarjeta en curso: lo revisa el administrador
         if (penalty != null && penalty.signum() > 0) {
             f.setAmount(penalty); f.setDescription(description); f.setStatus("PENDING");
         } else f.setStatus("CANCELLED");
         fees.save(f);
         return true;
+    }
+
+    /** ADMIN: crea una cuota para un departamento de su edificio. */
+    public Fee createDebt(DebtRequest r) {
+        access.assertBuilding(r.buildingId());
+        boolean unitInBuilding = residential.unitsByBuilding(r.buildingId()).stream().anyMatch(u -> u.idUnit().equals(r.unitId()));
+        if (!unitInBuilding) throw new BusinessException("El departamento no pertenece al edificio");
+        var f = new Fee();
+        f.setBuildingId(r.buildingId());
+        f.setUnitId(r.unitId());
+        f.setPeriod(r.period());
+        f.setType(r.type());
+        f.setDescription(r.description() == null || r.description().isBlank() ? defaultDescription(r.type(), r.period()) : r.description().trim());
+        f.setAmount(r.amount().setScale(2, RoundingMode.HALF_UP));
+        f.setDueDate(r.dueDate());
+        return createSingle(f);
     }
 
     public Fee createSingle(Fee f) {
@@ -129,8 +152,46 @@ public class FeeService {
         var f = fees.findForUpdate(id).orElseThrow(() -> BusinessException.notFound("Cuota no encontrada"));
         access.assertBuilding(f.getBuildingId());
         if (f.getPaidAmount().signum() > 0) throw new BusinessException("No se puede anular una cuota con pagos. Anula primero los pagos");
+        if (hasOnlinePaymentInProgress(f)) throw new PaymentAlreadyInProgressException();
         f.setStatus("CANCELLED");
-        return fees.save(f);
+        var saved = fees.save(f);
+        if (debtReasons != null) debtReasons.closeIfSettled(saved.getUnitId());
+        return saved;
+    }
+
+    public record DebtStatus(boolean hasDebt, BigDecimal overdueAmount, int overdueFeesCount) {}
+
+    /**
+     * Deuda vigente de un departamento: cuotas VENCIDAS (vencimiento antes de hoy) con saldo &gt; 0, en PENDING o PARTIAL,
+     * INCLUIDAS las cuotas de reservas. Es la misma regla que marca "Vencida" en la tabla de saldos de la web.
+     */
+    @Transactional(readOnly = true)
+    public DebtStatus debtStatus(Long unitId) {
+        LocalDate today = LocalDate.now();
+        var overdue = fees.findByUnitId(unitId).stream()
+                .filter(f -> "PENDING".equals(f.getStatus()) || "PARTIAL".equals(f.getStatus()))
+                .filter(f -> f.getDueDate().isBefore(today))
+                .filter(f -> f.getBalance().signum() > 0)
+                .toList();
+        BigDecimal amount = overdue.stream().map(Fee::getBalance).reduce(BigDecimal.ZERO, BigDecimal::add);
+        return new DebtStatus(!overdue.isEmpty(), amount, overdue.size());
+    }
+
+    /** Para la app: el residente de la unidad o el ADMIN de su edificio consultan si puede reservar. */
+    @Transactional(readOnly = true)
+    public DebtStatus debtStatusFor(Long unitId) {
+        access.assertUnit(unitId);
+        return debtStatus(unitId);
+    }
+
+    /** Opcional (setter) para no cambiar el constructor que usan los tests existentes. */
+    private DebtReasonService debtReasons;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDebtReasons(DebtReasonService debtReasons) { this.debtReasons = debtReasons; }
+
+    private boolean hasOnlinePaymentInProgress(Fee f) {
+        return onlineAttempts.existsByFeeIdAndStatusIn(f.getId(), OnlinePaymentStatus.activeStatuses());
     }
 
     @Transactional(readOnly = true)
@@ -139,10 +200,17 @@ public class FeeService {
         var mine = access.myUnitIds();
         if (unitId != null && !mine.contains(unitId)) throw BusinessException.forbidden("No tienes acceso a este departamento");
         base = unitId != null ? fees.findByUnitId(unitId) : mine.isEmpty() ? List.of() : fees.findByUnitIdIn(mine);
-        return base.stream()
+        var filtered = base.stream()
                 .filter(f -> buildingId == null || f.getBuildingId().equals(buildingId))
                 .filter(f -> period == null || period.isBlank() || f.getPeriod().equals(period))
-                .map(this::view)
+                .toList();
+        // motivo vigente de la deuda: solo en las cuotas con saldo pendiente
+        var withBalance = filtered.stream().filter(DebtReasonService::isOpen).map(Fee::getUnitId).collect(java.util.stream.Collectors.toSet());
+        var reasonByUnit = debtReasons == null ? java.util.Map.<Long, com.edifika.payment.interfaces.Dtos.DebtReasonSummary>of()
+                : debtReasons.currentByUnit(withBalance);
+        return filtered.stream()
+                .map(f -> DebtReasonService.isOpen(f) && reasonByUnit.containsKey(f.getUnitId())
+                        ? view(f).withDebtReason(reasonByUnit.get(f.getUnitId())) : view(f))
                 .filter(v -> status == null || status.isBlank() || v.status().equals(status) || ("OVERDUE".equals(status) && v.overdue()))
                 .sorted(Comparator.comparing(FeeView::period).reversed().thenComparing(FeeView::unitId))
                 .toList();
@@ -158,6 +226,6 @@ public class FeeService {
     public FeeView view(Fee f) {
         boolean overdue = ("PENDING".equals(f.getStatus()) || "PARTIAL".equals(f.getStatus())) && f.getDueDate().isBefore(LocalDate.now());
         return new FeeView(f.getId(), f.getBuildingId(), f.getUnitId(), f.getPeriod(), f.getType(), f.getDescription(),
-                f.getAmount(), f.getPaidAmount(), f.getBalance(), f.getDueDate(), f.getStatus(), overdue);
+                f.getAmount(), f.getPaidAmount(), f.getBalance(), f.getDueDate(), f.getStatus(), overdue, null);
     }
 }

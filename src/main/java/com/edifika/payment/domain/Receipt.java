@@ -26,4 +26,8 @@ public class Receipt {
     /** ISSUED | VOIDED */
     @Column(nullable = false, length = 20) private String status = "ISSUED";
     @Column(nullable = false) private LocalDateTime issuedAt = LocalDateTime.now();
+    // ---- Cuenta de deposito referencial del edificio (solo pagos en linea; null en los demas) ----
+    @Column(length = 80) private String depositBankName;
+    @Column(length = 150) private String depositAccountHolder;
+    @Column(length = 40) private String depositAccountMasked;
 }

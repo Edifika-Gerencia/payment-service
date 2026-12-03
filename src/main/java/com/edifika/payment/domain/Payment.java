@@ -20,7 +20,7 @@ public class Payment {
     /** Usuario que registro el pago */
     @Column(nullable = false) private Long registeredBy;
     @Column(nullable = false, precision = 14, scale = 2) private BigDecimal amount;
-    /** CASH | TRANSFER | DEPOSIT | CARD | YAPE_PLIN */
+    /** CASH | TRANSFER | DEPOSIT | CARD | YAPE_PLIN | CULQI (pago en linea aprobado) */
     @Column(nullable = false, length = 20) private String method;
     @Column(length = 80) private String reference;
     @Column(nullable = false) private LocalDate paymentDate;
@@ -32,4 +32,12 @@ public class Payment {
     @Column(length = 300) private String voidReason;
     @Column(nullable = false) private LocalDateTime createdAt = LocalDateTime.now();
     private LocalDateTime voidedAt;
+    // ---- Solo pagos en linea (CULQI); null en pagos manuales y en los anteriores ----
+    @Column(length = 4) private String cardLastFour;
+    @Column(length = 30) private String cardBrand;
+    @Column(length = 80) private String depositBankName;
+    @Column(length = 150) private String depositAccountHolder;
+    @Column(length = 40) private String depositAccountMasked;
+    /** Liquidacion de Culqi que incluye este pago (conciliacion). */
+    private Long settlementId;
 }

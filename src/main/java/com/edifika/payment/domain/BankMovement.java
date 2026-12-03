@@ -23,5 +23,7 @@ public class BankMovement {
     /** UNMATCHED | MATCHED */
     @Column(nullable = false, length = 20) private String status = "UNMATCHED";
     private Long paymentId;
+    /** Liquidacion de Culqi conciliada con este abono (en lugar de un pago individual). */
+    private Long settlementId;
     @Column(nullable = false) private LocalDateTime createdAt = LocalDateTime.now();
 }
