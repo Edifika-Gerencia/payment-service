@@ -43,6 +43,13 @@ public class InternalController {
         return Map.of("feeId", f.getId(), "status", f.getStatus());
     }
 
+    /** Para reservation-service: "vecino con deuda no puede reservar". */
+    @GetMapping("/units/{unitId}/debt-status")
+    public FeeService.DebtStatus debtStatus(@RequestHeader(value = "X-Service-Key", required = false) String k, @PathVariable Long unitId) {
+        auth(k);
+        return fees.debtStatus(unitId);
+    }
+
     @PostMapping("/reservations/{reservationId}/fee/cancel")
     public Map<String, Object> cancel(@RequestHeader(value = "X-Service-Key", required = false) String k,
                                       @PathVariable Long reservationId, @RequestBody CancelReservationFee r) {

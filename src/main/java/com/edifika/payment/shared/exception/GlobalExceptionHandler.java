@@ -3,7 +3,11 @@ package com.edifika.payment.shared.exception;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
+import com.edifika.payment.online.domain.exceptions.*;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.web.bind.MissingRequestHeaderException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -43,6 +47,46 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Map<String, Object>> integrity(Exception e) {
         LOG.warn("Violacion de integridad", e);
         return ResponseEntity.status(409).body(Map.of("message", "El registro ya existe o viola una restriccion de datos"));
+    }
+
+    // ---- Pagos en linea ----
+    @ExceptionHandler({DebtNotFoundException.class, PaymentNotFoundException.class})
+    public ResponseEntity<Map<String, Object>> notFound(RuntimeException e) {
+        return ResponseEntity.status(404).body(Map.of("message", e.getMessage()));
+    }
+
+    @ExceptionHandler({DebtAlreadyPaidException.class, PaymentAlreadyInProgressException.class, IllegalStateException.class})
+    public ResponseEntity<Map<String, Object>> conflict(RuntimeException e) {
+        return ResponseEntity.status(409).body(Map.of("message", e.getMessage()));
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> illegalArgument(IllegalArgumentException e) {
+        return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+    }
+
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ResponseEntity<Map<String, Object>> missingHeader(MissingRequestHeaderException e) {
+        return ResponseEntity.badRequest().body(Map.of("message", "Falta el header " + e.getHeaderName()));
+    }
+
+    @ExceptionHandler(AuthenticationException.class)
+    public ResponseEntity<Map<String, Object>> unauthorized(AuthenticationException e) {
+        return ResponseEntity.status(401).body(Map.of("message", "No autorizado"));
+    }
+
+    /** 502: la pasarela fallo. El mensaje es para el usuario; el detalle tecnico solo va al log. */
+    @ExceptionHandler(PaymentGatewayException.class)
+    public ResponseEntity<Map<String, Object>> gateway(PaymentGatewayException e) {
+        LOG.warn("Error de pasarela de pagos (outcomeUnknown={}): {}", e.isOutcomeUnknown(), e.getMessage());
+        return ResponseEntity.status(502).body(Map.of("message", e.getMessage(), "outcomeUnknown", e.isOutcomeUnknown()));
+    }
+
+    /** 503: un servicio externo (p. ej. Residential) no responde. */
+    @ExceptionHandler(ResourceAccessException.class)
+    public ResponseEntity<Map<String, Object>> unavailable(ResourceAccessException e) {
+        LOG.error("Servicio externo no disponible: {}", e.getMessage());
+        return ResponseEntity.status(503).body(Map.of("message", "Servicio no disponible temporalmente. Intente más tarde."));
     }
 
     @ExceptionHandler(Exception.class)

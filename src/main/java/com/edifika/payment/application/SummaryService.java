@@ -25,9 +25,12 @@ public class SummaryService {
     private final WaterReadingRepository water;
     private final BankMovementRepository bank;
     private final Access access;
+    private final BuildingDepositAccountRepository depositAccounts;
 
     public SummaryService(FeeRepository fees, PaymentRepository payments, ExpenseRepository expenses,
-                          WaterReadingRepository water, BankMovementRepository bank, Access access) {
+                          WaterReadingRepository water, BankMovementRepository bank, Access access,
+                          BuildingDepositAccountRepository depositAccounts) {
+        this.depositAccounts = depositAccounts;
         this.fees = fees;
         this.payments = payments;
         this.expenses = expenses;
@@ -39,6 +42,30 @@ public class SummaryService {
     private static BigDecimal sum(Collection<BigDecimal> xs) { return xs.stream().reduce(BigDecimal.ZERO, BigDecimal::add); }
     private static BigDecimal pct(BigDecimal a, BigDecimal b) {
         return b.signum() == 0 ? BigDecimal.ZERO : a.multiply(BigDecimal.valueOf(100)).divide(b, 2, RoundingMode.HALF_UP);
+    }
+
+    /** Opcional (setter) para no cambiar el constructor que usan los tests existentes. */
+    private com.edifika.payment.infrastructure.DebtReasonRepository debtReasons;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setDebtReasons(com.edifika.payment.infrastructure.DebtReasonRepository debtReasons) { this.debtReasons = debtReasons; }
+
+    /**
+     * Departamentos con saldo pendiente (misma base que la tabla "Residentes con saldos pendientes") agrupados por la
+     * categoria de su motivo vigente; SIN_MOTIVO los que aun no tienen uno.
+     */
+    Map<String, Long> debtorsByReason(Long buildingId) {
+        var debtorUnits = fees.findByBuildingId(buildingId).stream()
+                .filter(f -> ("PENDING".equals(f.getStatus()) || "PARTIAL".equals(f.getStatus())) && f.getBalance().signum() > 0)
+                .map(Fee::getUnitId).collect(java.util.stream.Collectors.toSet());
+        Map<Long, String> reasonByUnit = new HashMap<>();
+        if (debtReasons != null) {
+            debtReasons.findByBuildingIdAndCurrentTrue(buildingId)
+                    .forEach(r -> reasonByUnit.put(r.getUnitId(), r.getCategory()));
+        }
+        Map<String, Long> out = new TreeMap<>();
+        for (Long unit : debtorUnits) out.merge(reasonByUnit.getOrDefault(unit, "SIN_MOTIVO"), 1L, Long::sum);
+        return out;
     }
 
     /** Resumen financiero de un edificio (solo administrador). */
@@ -111,7 +138,51 @@ public class SummaryService {
         out.put("bankUnmatched", movs.stream().filter(m -> "UNMATCHED".equals(m.getStatus())).count());
         out.put("bankMatched", movs.stream().filter(m -> "MATCHED".equals(m.getStatus())).count());
         out.put("paymentsNotReconciled", payments.findReconcilable(buildingId).size());
+        // ---- nuevos: pagos en linea (Culqi) y cuenta de deposito referencial ----
+        Map<String, BigDecimal> byMethod = new TreeMap<>();
+        okPayments.forEach(p -> byMethod.merge(p.getMethod(), p.getAmount(), BigDecimal::add));
+        var culqiInPeriod = okPayments.stream().filter(p -> PaymentService.CULQI.equals(p.getMethod()))
+                .sorted(Comparator.comparing(Payment::getPaymentDate).thenComparing(Payment::getId)).toList();
+        out.put("collectedByMethod", byMethod);
+        out.put("collectedCulqi", sum(culqiInPeriod.stream().map(Payment::getAmount).toList()));
+        // lo cobrado con tarjeta que todavia no llego en una liquidacion (no depende del periodo)
+        out.put("culqiPendingSettlement", sum(payments.findByBuildingId(buildingId).stream()
+                .filter(p -> PaymentService.CULQI.equals(p.getMethod()) && "REGISTERED".equals(p.getStatus()) && p.getSettlementId() == null)
+                .map(Payment::getAmount).toList()));
+        out.put("culqiPayments", culqiInPeriod.stream().map(SummaryService::culqiRow).toList());
+        out.put("depositAccount", depositAccount(buildingId));
+        out.put("debtorsByReason", debtorsByReason(buildingId));
         return out;
+    }
+
+    private Map<String, Object> depositAccount(Long buildingId) {
+        return depositAccounts.findByBuildingId(buildingId).map(SummaryService::accountRow).orElse(null);
+    }
+
+    /** Solo datos referenciales y el numero enmascarado (el resumen tambien llega a report-service). */
+    private static Map<String, Object> accountRow(BuildingDepositAccount a) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("bankName", a.getBankName());
+        m.put("accountHolder", a.getAccountHolder());
+        m.put("accountNumberMasked", a.getAccountNumberMasked());
+        m.put("referential", true);
+        return m;
+    }
+
+    private static Map<String, Object> culqiRow(Payment p) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("paymentId", p.getId());
+        m.put("feeId", p.getFeeId());
+        m.put("unitId", p.getUnitId());
+        m.put("amount", p.getAmount());
+        m.put("paymentDate", p.getPaymentDate());
+        m.put("operationId", p.getReference());
+        m.put("cardBrand", p.getCardBrand());
+        m.put("cardLastFour", p.getCardLastFour());
+        m.put("receiptId", p.getReceiptId());
+        m.put("settlementId", p.getSettlementId());
+        m.put("reconciled", p.isReconciled());
+        return m;
     }
 
     /** Resumen personal del residente: deuda, vencido y proximo vencimiento de sus departamentos. */
@@ -119,7 +190,7 @@ public class SummaryService {
         Map<Long, Map<String, Object>> out = new TreeMap<>();
         java.util.function.Function<Long, Map<String, Object>> row = id -> out.computeIfAbsent(id, k -> new LinkedHashMap<>(Map.of(
                 "buildingId", k, "billed", BigDecimal.ZERO, "collected", BigDecimal.ZERO, "overdue", BigDecimal.ZERO,
-                "expenses", BigDecimal.ZERO, "expenseCount", 0, "lastExpense", "")));
+                "expenses", BigDecimal.ZERO, "expenseCount", 0, "lastExpense", "", "collectedOnline", BigDecimal.ZERO)));
         LocalDate today = LocalDate.now();
         for (var f : fees.findAll()) {
             if ("CANCELLED".equals(f.getStatus())) continue;
@@ -135,6 +206,14 @@ public class SummaryService {
             String d = e.getExpenseDate().toString();
             if (d.compareTo((String) r.get("lastExpense")) > 0) r.put("lastExpense", d);
         }
+        // nuevos: cobrado con tarjeta (Culqi) y cuenta de deposito referencial por edificio
+        for (var p : payments.findAll()) {
+            if (!PaymentService.CULQI.equals(p.getMethod()) || !"REGISTERED".equals(p.getStatus())) continue;
+            row.apply(p.getBuildingId()).merge("collectedOnline", p.getAmount(), (a, b) -> ((BigDecimal) a).add((BigDecimal) b));
+        }
+        var accounts = depositAccounts.findByBuildingIdIn(out.keySet()).stream()
+                .collect(Collectors.toMap(BuildingDepositAccount::getBuildingId, SummaryService::accountRow));
+        out.forEach((id, r) -> r.put("depositAccount", accounts.get(id)));
         return out.values();
     }
 

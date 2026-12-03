@@ -107,6 +107,8 @@ public class BankService {
         var p = payments.findById(paymentId).orElseThrow(() -> BusinessException.notFound("Pago no encontrado"));
         if (!"UNMATCHED".equals(m.getStatus())) throw new BusinessException("El movimiento ya esta conciliado");
         if (!"REGISTERED".equals(p.getStatus())) throw new BusinessException("El pago esta anulado");
+        if (PaymentService.CULQI.equals(p.getMethod()))
+            throw new BusinessException("Los pagos con tarjeta (Culqi) se concilian con su liquidacion, no uno a uno");
         if (p.isReconciled()) throw new BusinessException("El pago ya esta conciliado");
         if (!m.getBuildingId().equals(p.getBuildingId())) throw new BusinessException("El pago y el movimiento son de edificios distintos");
         if (m.getAmount().compareTo(p.getAmount()) != 0)
@@ -117,6 +119,8 @@ public class BankService {
 
     public BankMovement unmatch(Long movementId) {
         var m = own(movementId);
+        if (m.getSettlementId() != null)
+            throw new BusinessException("Este abono esta conciliado con una liquidacion de Culqi y no se puede desconciliar");
         if (m.getPaymentId() != null) payments.findById(m.getPaymentId()).ifPresent(p -> { p.setReconciled(false); payments.save(p); });
         m.setStatus("UNMATCHED");
         m.setPaymentId(null);
@@ -125,7 +129,7 @@ public class BankService {
 
     /** Si el banco ya tiene el abono (mismo monto y referencia = numero de operacion), lo deja conciliado. */
     public boolean tryLinkByReference(Payment p) {
-        if (p.getReference() == null) return false;
+        if (p.getReference() == null || PaymentService.CULQI.equals(p.getMethod())) return false;
         return movements.findByBuildingIdOrderByMovementDateDesc(p.getBuildingId()).stream()
                 .filter(m -> "UNMATCHED".equals(m.getStatus()) && m.getReference() != null
                         && m.getReference().equalsIgnoreCase(p.getReference()) && m.getAmount().compareTo(p.getAmount()) == 0)
